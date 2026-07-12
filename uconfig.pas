@@ -5,7 +5,7 @@ unit uconfig;
 interface
 
 uses
-  Classes, SysUtils, IniFiles;
+  Classes, SysUtils, IniFiles, BaseUnix;
 
 type
   TLightConfig = record
@@ -55,9 +55,13 @@ var
   Dir: string;
 begin
   inherited;
-  Dir := GetEnvironmentVariable('HOME') + '/.config/elgato-light-controller';
-  if not DirectoryExists(Dir) then ForceDirectories(Dir);
-  FPath := Dir + '/config.ini';
+  Dir := GetEnvironmentVariable('XDG_CONFIG_HOME');
+  if Dir = '' then
+    Dir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.config';
+  Dir := IncludeTrailingPathDelimiter(Dir) + 'elgato-light-controller';
+  if (not DirectoryExists(Dir)) and (not ForceDirectories(Dir)) then
+    raise EInOutError.CreateFmt('Cannot create configuration directory: %s', [Dir]);
+  FPath := IncludeTrailingPathDelimiter(Dir) + 'config.ini';
   SetLength(FLights, 0);
   FLinkedMode := True;
   FPollInterval := 3000;
@@ -85,11 +89,15 @@ begin
   try
     FLinkedMode := Ini.ReadBool('App', 'LinkedMode', True);
     FPollInterval := Ini.ReadInteger('App', 'PollInterval', 3000);
+    if FPollInterval < 0 then FPollInterval := 0;
+    if FPollInterval > 3600000 then FPollInterval := 3600000;
     FWinLeft := Ini.ReadInteger('App', 'WinLeft', -1);
     FWinTop := Ini.ReadInteger('App', 'WinTop', -1);
     FWinWidth := Ini.ReadInteger('App', 'WinWidth', 720);
     FWinHeight := Ini.ReadInteger('App', 'WinHeight', 700);
     N := Ini.ReadInteger('App', 'LightCount', 0);
+    if N < 0 then N := 0;
+    if N > 1024 then N := 1024;
     SetLength(FLights, N);
     for I := 0 to N - 1 do
     begin
@@ -97,9 +105,15 @@ begin
       FLights[I].Name := Ini.ReadString(S, 'Name', 'Light ' + IntToStr(I + 1));
       FLights[I].Address := Ini.ReadString(S, 'Address', '');
       FLights[I].Port := Ini.ReadInteger(S, 'Port', 9123);
+      if (FLights[I].Port < 1) or (FLights[I].Port > 65535) then
+        FLights[I].Port := 9123;
       FLights[I].LastOn := Ini.ReadBool(S, 'On', False);
       FLights[I].LastBrightness := Ini.ReadInteger(S, 'Brightness', 50);
+      if FLights[I].LastBrightness < 0 then FLights[I].LastBrightness := 0;
+      if FLights[I].LastBrightness > 100 then FLights[I].LastBrightness := 100;
       FLights[I].LastTemperature := Ini.ReadInteger(S, 'Temperature', 200);
+      if FLights[I].LastTemperature < 143 then FLights[I].LastTemperature := 143;
+      if FLights[I].LastTemperature > 344 then FLights[I].LastTemperature := 344;
     end;
   finally
     Ini.Free;
@@ -112,8 +126,10 @@ var
   Secs: TStringList;
   I: integer;
   S: string;
+  TempPath: string;
 begin
-  Ini := TIniFile.Create(FPath);
+  TempPath := FPath + '.tmp';
+  Ini := TIniFile.Create(TempPath);
   try
     Secs := TStringList.Create;
     try
@@ -141,8 +157,14 @@ begin
       Ini.WriteInteger(S, 'Brightness', FLights[I].LastBrightness);
       Ini.WriteInteger(S, 'Temperature', FLights[I].LastTemperature);
     end;
+    Ini.UpdateFile;
   finally
     Ini.Free;
+  end;
+  if fpRename(TempPath, FPath) <> 0 then
+  begin
+    DeleteFile(TempPath);
+    raise EInOutError.CreateFmt('Cannot replace configuration file: %s', [FPath]);
   end;
 end;
 
@@ -150,6 +172,7 @@ function TAppConfig.AddLight(const AName, AAddr: string; APort: integer): intege
 var
   Idx: integer;
 begin
+  if (APort < 1) or (APort > 65535) then APort := 9123;
   Idx := Length(FLights);
   SetLength(FLights, Idx + 1);
   FLights[Idx].Name := AName;

@@ -5,9 +5,11 @@ unit ulightmanager;
 interface
 
 uses
-  Classes, SysUtils, fphttpclient, fpjson, jsonparser, process;
+  Classes, SysUtils, fphttpclient, fpjson, jsonparser, process, syncobjs;
 
 type
+  TCancelCheck = function: boolean of object;
+
   TLightState = record
     Online: boolean;
     IsOn: boolean;
@@ -32,8 +34,8 @@ function LM_FetchState(const Addr: string; Port: integer): TLightState;
 function LM_FetchInfo(const Addr: string; Port: integer): TLightInfo;
 function LM_SendState(const Addr: string; Port: integer;
   IsOn: boolean; Bright, Temp: integer): boolean;
-function LM_DiscoverAvahi(CancelFlag: PBoolean = nil): TFoundLightArray;
-function LM_ScanSubnet(CancelFlag: PBoolean = nil): TFoundLightArray;
+function LM_DiscoverAvahi(CancelCheck: TCancelCheck = nil): TFoundLightArray;
+function LM_ScanSubnet(CancelCheck: TCancelCheck = nil): TFoundLightArray;
 function LM_GetLocalIP: string;
 function LM_GetSubnetDescription: string;  // returns human-readable subnet info for debug
 function MiredsToKelvin(M: integer): integer;
@@ -157,7 +159,7 @@ begin
   end;
 end;
 
-function LM_DiscoverAvahi(CancelFlag: PBoolean = nil): TFoundLightArray;
+function LM_DiscoverAvahi(CancelCheck: TCancelCheck = nil): TFoundLightArray;
 var
   P: TProcess;
   Out_: TStringList;
@@ -189,7 +191,7 @@ begin
       // Read output incrementally until process exits
       while P.Running do
       begin
-        if (CancelFlag <> nil) and CancelFlag^ then
+        if Assigned(CancelCheck) and CancelCheck() then
         begin
           P.Terminate(0);
           Break;
@@ -213,7 +215,7 @@ begin
 
       for I := 0 to Out_.Count - 1 do
       begin
-        if (CancelFlag <> nil) and CancelFlag^ then Break;
+        if Assigned(CancelCheck) and CancelCheck() then Break;
 
         Line := Out_[I];
         if (Length(Line) = 0) or (Line[1] <> '=') then Continue;
@@ -274,6 +276,7 @@ var
   Tok: string;
 begin
   Result := 0;
+  FillChar(Parts, SizeOf(Parts), 0);
   Idx := 0;
   Start := 1;
   for P := 1 to Length(S) + 1 do
@@ -366,7 +369,7 @@ var
   Raw: string;
   Lines: TStringList;
   I, SlashPos, SrcPos, DevPos: integer;
-  Line, Token, IPStr, CIDRStr: string;
+  Line, Token: string;
   Mask: UInt32;
   DevName: string;
   ParsedIP: string;
@@ -535,28 +538,105 @@ begin
     Result := '';
 end;
 
+{ Shared state for a parallel subnet scan. Workers atomically claim the next
+  IP index via FNext and append hits under FLock. }
+type
+  TScanContext = class
+    Lock: TCriticalSection;
+    Next: longint;            // claimed via InterLockedIncrement
+    IPs: array of UInt32;     // host addresses to probe (immutable during scan)
+    Found: TFoundLightArray;  // guarded by Lock
+  CancelCheck: TCancelCheck;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  { TScanWorker — repeatedly claims an IP and probes it until the list is
+    exhausted or the scan is cancelled. }
+  TScanWorker = class(TThread)
+  private
+    FCtx: TScanContext;
+  public
+    constructor Create(ACtx: TScanContext);
+    procedure Execute; override;
+  end;
+
+constructor TScanContext.Create;
+begin
+  inherited Create;
+  Lock := TCriticalSection.Create;
+  Next := 0;
+end;
+
+destructor TScanContext.Destroy;
+begin
+  Lock.Free;
+  inherited Destroy;
+end;
+
+constructor TScanWorker.Create(ACtx: TScanContext);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FCtx := ACtx;
+end;
+
+procedure TScanWorker.Execute;
+var
+  Idx: integer;
+  Addr: string;
+  St: TLightState;
+  Info: TLightInfo;
+  FL: TFoundLight;
+begin
+  while True do
+  begin
+    if Assigned(FCtx.CancelCheck) and FCtx.CancelCheck() then Break;
+    // InterLockedIncrement returns the post-increment value; -1 gives 0-based index
+    Idx := InterLockedIncrement(FCtx.Next) - 1;
+    if Idx > High(FCtx.IPs) then Break;
+
+    Addr := UInt32ToIP(FCtx.IPs[Idx]);
+    St := LM_FetchState(Addr, 9123);
+    if not St.Online then Continue;
+
+    Info := LM_FetchInfo(Addr, 9123);
+    FL.Address := Addr;
+    FL.Port := 9123;
+    if Info.Online and (Info.ProductName <> '') then
+      FL.DisplayName := Info.ProductName
+    else
+      FL.DisplayName := 'Elgato Light';
+
+    FCtx.Lock.Enter;
+    try
+      SetLength(FCtx.Found, Length(FCtx.Found) + 1);
+      FCtx.Found[High(FCtx.Found)] := FL;
+    finally
+      FCtx.Lock.Leave;
+    end;
+  end;
+end;
+
 { Scans every host address in the local subnet for Elgato lights on port 9123.
-  Uses the same LM_FetchState that the poll timer uses successfully. }
-function LM_ScanSubnet(CancelFlag: PBoolean = nil): TFoundLightArray;
+  Probing is fanned out across a pool of worker threads — each host has a 2s
+  timeout, so a serial scan of a /24 could take minutes; the pool keeps it to
+  a few seconds. Uses the same LM_FetchState that the poll timer uses. }
+function LM_ScanSubnet(CancelCheck: TCancelCheck = nil): TFoundLightArray;
 var
   Sub: TSubnetInfo;
   HostIP: UInt32;
   MaxHosts: UInt32;
-  Addr: string;
-  St: TLightState;
-  Info: TLightInfo;
-  J, Cnt: integer;
-  Dup: boolean;
+  Ctx: TScanContext;
+  Workers: array of TScanWorker;
+  NumWorkers, I: integer;
   Log: TStringList;
   LogPath: string;
-  Tested, Found: integer;
 const
   MAX_SCAN_HOSTS = 4094;
+  MAX_WORKERS = 64;
 begin
   Result := nil;
-  Cnt := 0;
-  Tested := 0;
-  Found := 0;
   LogPath := GetEnvironmentVariable('HOME') + '/.config/elgato-light-controller/scan.log';
 
   Log := TStringList.Create;
@@ -576,57 +656,52 @@ begin
     if MaxHosts > MAX_SCAN_HOSTS then
       MaxHosts := MAX_SCAN_HOSTS;
 
-    HostIP := Sub.NetworkAddr + 1;
-    while HostIP < Sub.BroadcastAddr do
-    begin
-      if (HostIP - Sub.NetworkAddr) > MaxHosts then Break;
-      if (CancelFlag <> nil) and CancelFlag^ then
-      begin
-        Log.Add('CANCELLED at ' + UInt32ToIP(HostIP));
-        Break;
-      end;
+    Ctx := TScanContext.Create;
+    try
+      Ctx.CancelCheck := CancelCheck;
 
-      if HostIP = Sub.LocalAddr then
+      // Build the immutable list of host addresses to probe (skip our own IP)
+      HostIP := Sub.NetworkAddr + 1;
+      while HostIP < Sub.BroadcastAddr do
       begin
-        Inc(HostIP);
-        Continue;
-      end;
-
-      Addr := UInt32ToIP(HostIP);
-      Inc(Tested);
-      St := LM_FetchState(Addr, 9123);
-      if St.Online then
-      begin
-        Inc(Found);
-        Log.Add('FOUND: ' + Addr + ' on=' + BoolToStr(St.IsOn, '1', '0') +
-                ' bright=' + IntToStr(St.Brightness) +
-                ' temp=' + IntToStr(St.Temperature));
-
-        Dup := False;
-        for J := 0 to Cnt - 1 do
-          if Result[J].Address = Addr then begin Dup := True; Break; end;
-        if not Dup then
+        if (HostIP - Sub.NetworkAddr) > MaxHosts then Break;
+        if HostIP <> Sub.LocalAddr then
         begin
-          SetLength(Result, Cnt + 1);
-          Result[Cnt].Address := Addr;
-          Result[Cnt].Port := 9123;
-          Info := LM_FetchInfo(Addr, 9123);
-          if Info.Online and (Info.ProductName <> '') then
-            Result[Cnt].DisplayName := Info.ProductName
-          else
-            Result[Cnt].DisplayName := 'Elgato Light';
-          Inc(Cnt);
+          SetLength(Ctx.IPs, Length(Ctx.IPs) + 1);
+          Ctx.IPs[High(Ctx.IPs)] := HostIP;
         end;
+        Inc(HostIP);
       end;
 
-      Inc(HostIP);
-    end;
+      NumWorkers := Length(Ctx.IPs);
+      if NumWorkers > MAX_WORKERS then NumWorkers := MAX_WORKERS;
 
-    Log.Add('---');
-    Log.Add('Tested: ' + IntToStr(Tested));
-    Log.Add('Found: ' + IntToStr(Found));
-    Log.Add('Added: ' + IntToStr(Cnt));
-    Log.SaveToFile(LogPath);
+      // Spawn the pool, then wait for all workers to drain the IP list
+      SetLength(Workers, NumWorkers);
+      for I := 0 to NumWorkers - 1 do
+        Workers[I] := TScanWorker.Create(Ctx);
+      for I := 0 to NumWorkers - 1 do
+        Workers[I].Start;
+      for I := 0 to NumWorkers - 1 do
+      begin
+        Workers[I].WaitFor;
+        Workers[I].Free;
+      end;
+
+      Result := Ctx.Found;
+
+      for I := 0 to High(Result) do
+        Log.Add('FOUND: ' + Result[I].Address + ' (' + Result[I].DisplayName + ')');
+      Log.Add('---');
+      Log.Add('Tested: ' + IntToStr(Length(Ctx.IPs)));
+      Log.Add('Workers: ' + IntToStr(NumWorkers));
+      if Assigned(CancelCheck) and CancelCheck() then
+        Log.Add('CANCELLED');
+      Log.Add('Found: ' + IntToStr(Length(Result)));
+      Log.SaveToFile(LogPath);
+    finally
+      Ctx.Free;
+    end;
   finally
     Log.Free;
   end;

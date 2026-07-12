@@ -17,11 +17,15 @@ type
   private
     FMode: TDiscoverMode;
     FLights: TFoundLightArray;
+    FDone: LongInt;
+    function GetDone: boolean;
+    function GetCancelled: boolean;
   public
-    Cancelled: boolean;
-    Done: boolean;
     constructor Create(AMode: TDiscoverMode);
     procedure Execute; override;
+    function CancellationRequested: boolean;
+    property Done: boolean read GetDone;
+    property Cancelled: boolean read GetCancelled;
     property Lights: TFoundLightArray read FLights;
   end;
 
@@ -41,13 +45,15 @@ type
   private
     FTargets: array of TPollTarget;
     FResults: array of TPollResult;
+    FDone: LongInt;
+    function GetDone: boolean;
   public
-    Done: boolean;
     SendGen: integer;  // snapshot of FSendGen at creation — stale if changed
     constructor Create(const ATargets: array of TPollTarget);
     procedure Execute; override;
     function ResultCount: integer;
     function GetResult(I: integer): TPollResult;
+    property Done: boolean read GetDone;
   end;
 
   { TSendThread — sends state to one or more lights in background }
@@ -66,8 +72,9 @@ type
     FIsOn: boolean;
     FBright: integer;
     FTemp: integer;
+    FDone: LongInt;
+    function GetDone: boolean;
   public
-    Done: boolean;
     Linked: boolean;      // context for completion handler
     SelIdx: integer;      // context for completion handler
     constructor Create(const ATargets: array of TSendTarget;
@@ -78,6 +85,7 @@ type
     property IsOn: boolean read FIsOn;
     property Bright: integer read FBright;
     property Temp: integer read FTemp;
+    property Done: boolean read GetDone;
   end;
 
   { TMainForm }
@@ -193,8 +201,7 @@ begin
   inherited Create(True);
   FreeOnTerminate := False;
   FMode := AMode;
-  Cancelled := False;
-  Done := False;
+  FDone := 0;
   SetLength(FLights, 0);
 end;
 
@@ -202,12 +209,27 @@ procedure TDiscoverThread.Execute;
 begin
   try
     case FMode of
-      dmAvahi:   FLights := LM_DiscoverAvahi(@Cancelled);
-      dmSubnet:  FLights := LM_ScanSubnet(@Cancelled);
+      dmAvahi:   FLights := LM_DiscoverAvahi(@CancellationRequested);
+      dmSubnet:  FLights := LM_ScanSubnet(@CancellationRequested);
     end;
   except
   end;
-  Done := True;
+  InterLockedExchange(FDone, 1);
+end;
+
+function TDiscoverThread.GetDone: boolean;
+begin
+  Result := InterLockedCompareExchange(FDone, 0, 0) <> 0;
+end;
+
+function TDiscoverThread.GetCancelled: boolean;
+begin
+  Result := Terminated;
+end;
+
+function TDiscoverThread.CancellationRequested: boolean;
+begin
+  Result := Terminated;
 end;
 
 { TPollThread }
@@ -218,7 +240,7 @@ var
 begin
   inherited Create(True);
   FreeOnTerminate := False;
-  Done := False;
+  FDone := 0;
   SetLength(FTargets, Length(ATargets));
   SetLength(FResults, Length(ATargets));
   for I := 0 to High(ATargets) do
@@ -236,6 +258,7 @@ begin
   try
     for I := 0 to High(FTargets) do
     begin
+      if Terminated then Break;
       St := LM_FetchState(FTargets[I].Address, FTargets[I].Port);
       FResults[I].Online := St.Online;
       FResults[I].IsOn := St.IsOn;
@@ -244,7 +267,12 @@ begin
     end;
   except
   end;
-  Done := True;
+  InterLockedExchange(FDone, 1);
+end;
+
+function TPollThread.GetDone: boolean;
+begin
+  Result := InterLockedCompareExchange(FDone, 0, 0) <> 0;
 end;
 
 function TPollThread.ResultCount: integer;
@@ -266,7 +294,7 @@ var
 begin
   inherited Create(True);
   FreeOnTerminate := False;
-  Done := False;
+  FDone := 0;
   FIsOn := AOn;
   FBright := ABright;
   FTemp := ATemp;
@@ -285,12 +313,20 @@ var
 begin
   try
     for I := 0 to High(FTargets) do
+    begin
+      if Terminated then Break;
       FResults[I].Success := LM_SendState(
         FTargets[I].Address, FTargets[I].Port,
         FIsOn, FBright, FTemp);
+    end;
   except
   end;
-  Done := True;
+  InterLockedExchange(FDone, 1);
+end;
+
+function TSendThread.GetDone: boolean;
+begin
+  Result := InterLockedCompareExchange(FDone, 0, 0) <> 0;
 end;
 
 function TSendThread.ResultCount: integer;
@@ -422,7 +458,7 @@ begin
   begin
     DT := FDiscoverThread;
     FDiscoverThread := nil;
-    DT.Cancelled := True;
+    DT.Terminate;
     Application.ProcessMessages;
     CheckSynchronize(0);
     try DT.WaitFor; except end;
@@ -434,6 +470,7 @@ begin
   begin
     PT := FPollThread;
     FPollThread := nil;
+    PT.Terminate;
     Application.ProcessMessages;
     CheckSynchronize(0);
     try PT.WaitFor; except end;
@@ -445,6 +482,7 @@ begin
   begin
     ST := FSendThread;
     FSendThread := nil;
+    ST.Terminate;
     Application.ProcessMessages;
     CheckSynchronize(0);
     try ST.WaitFor; except end;
@@ -1309,7 +1347,7 @@ procedure TMainForm.EvCancelScan(Sender: TObject);
 begin
   if FDiscoverThread <> nil then
   begin
-    FDiscoverThread.Cancelled := True;
+    FDiscoverThread.Terminate;
     Status('Cancelling scan...');
     LblStatus.Font.Color := RGBToColor(255, 180, 80);
   end;
